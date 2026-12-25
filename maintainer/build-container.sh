@@ -10,6 +10,8 @@ pkgs=(
     libssl-dev
     openssl
     pkg-config
+    python3
+    python3-dev
 )
 
 pdf_sets=(
