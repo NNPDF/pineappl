@@ -1035,3 +1035,28 @@ class TestGrid:
         np.testing.assert_allclose(g_evinfo.pids1, [-5, -3, -1, 2, 4])
         assert g_evinfo.x1.size == 23
         np.testing.assert_allclose(g_evinfo.x1[0], 0.01437507)
+
+    def test_set_convolutions(self, fake_grids):
+        g = fake_grids.grid_with_generic_convolution(
+            nb_convolutions=2,
+            channels=[Channel([([2, -2], 0.1)])],
+            orders=ORDERS,
+            convolutions=[CONVOBJECT, CONVOBJECT],
+            bins=[1, 2, 3],
+        )
+
+        # Update both PID and convolution type
+        new_convs = [
+            Conv(convolution_types=ConvType(polarized=False, time_like=False), pid=22),
+            Conv(convolution_types=ConvType(polarized=True, time_like=False), pid=2212),
+        ]
+        g.convolutions = new_convs
+        assert g.convolutions[0].pid == 22
+        assert not g.convolutions[0].convolution_types.polarized
+        assert g.convolutions[1].pid == 2212
+        assert g.convolutions[1].convolution_types.polarized
+
+        # Length mismatch raises ValueError without mutating the grid
+        with pytest.raises(ValueError, match="expected 2 convolutions, found 1"):
+            g.convolutions = [CONVOBJECT]
+        assert g.convolutions[0].pid == 22

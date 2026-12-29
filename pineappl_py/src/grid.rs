@@ -748,6 +748,31 @@ impl PyGrid {
             .collect()
     }
 
+    /// Set the type(s) of convolution(s) for the current Grid.
+    ///
+    /// Parameters
+    /// ----------
+    /// convolutions : list of `PyConv`
+    ///     One entry per convolution (type and PID).
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValueError` if the number of convolutions does not match the grid.
+    #[setter]
+    pub fn set_convolutions(&mut self, convolutions: Vec<PyRef<'_, PyConv>>) -> PyResult<()> {
+        let expected = self.grid.convolutions().len();
+        if convolutions.len() != expected {
+            return Err(PyValueError::new_err(format!(
+                "expected {expected} convolutions, found {}",
+                convolutions.len()
+            )));
+        }
+        for (dst, src) in self.grid.convolutions_mut().iter_mut().zip(convolutions) {
+            *dst = src.conv.clone();
+        }
+        Ok(())
+    }
+
     /// Get the interpolation specifications for the current grid.
     ///
     /// Returns
