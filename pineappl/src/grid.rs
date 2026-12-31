@@ -1380,6 +1380,130 @@ impl Grid {
         }
     }
 
+    /// Reduces the number of channels by computing a CR factorization of the channel matrix.
+    ///
+    /// Writing the integrand for a given order and bin as `g^T A b`, where `g` is the vector of
+    /// subgrids, `b` is the vector of unique PID tuples, and `A` is the `n x m` channel
+    /// coefficient matrix, the CR factorization decomposes `A = C R` with rank `r <= min(n, m)`.
+    /// This rewrites the integrand as `(C^T g)^T R b` with only `r` channels and subgrids.
+    ///
+    /// Rows corresponding to channels whose subgrids are all empty do not contribute to the rank.
+    /// The grid is left unchanged if the rank is `0` or equal to the current number of channels,
+    /// or if the factorization residual exceeds the numerical tolerance.
+    ///
+    /// Returns `true` if the grid was modified.
+    pub fn reduce_channels(&mut self) -> bool {
+        let num_channels = self.channels.len();
+        if num_channels <= 1 {
+            return false;
+        }
+
+        // Collect all unique PID tuples appearing in active (non-empty) channels.
+        let active: Vec<bool> = (0..num_channels)
+            .map(|ch| {
+                self.subgrids
+                    .slice(s![.., .., ch])
+                    .iter()
+                    .any(|subgrid| !subgrid.is_empty())
+            })
+            .collect();
+
+        let mut pid_index: BTreeMap<Vec<i32>, usize> = BTreeMap::new();
+        for (ch, is_active) in active.iter().copied().enumerate() {
+            if !is_active {
+                continue;
+            }
+            for (pids, _) in self.channels[ch].entry() {
+                let next_idx = pid_index.len();
+                pid_index.entry(pids.clone()).or_insert(next_idx);
+            }
+        }
+
+        let num_pids = pid_index.len();
+        if num_pids == 0 {
+            return false;
+        }
+
+        let mut matrix = Array2::<f64>::zeros((num_channels, num_pids));
+        for (ch, is_active) in active.iter().copied().enumerate() {
+            if !is_active {
+                continue;
+            }
+            for (pids, factor) in self.channels[ch].entry() {
+                let col = pid_index[pids];
+                matrix[[ch, col]] += *factor;
+            }
+        }
+
+        let Some((c_mat, r_mat)) = cr_factorization(&matrix) else {
+            return false;
+        };
+
+        let rank = c_mat.ncols();
+        if rank == 0 || rank >= num_channels {
+            return false;
+        }
+
+        let pid_tuples: Vec<Vec<i32>> = {
+            let mut tuples = vec![Vec::new(); num_pids];
+            for (pids, idx) in pid_index {
+                tuples[idx] = pids;
+            }
+            tuples
+        };
+
+        let mut new_channels = Vec::with_capacity(rank);
+        for row in 0..rank {
+            let entries: Vec<(Vec<i32>, f64)> = (0..num_pids)
+                .filter_map(|col| {
+                    let val = r_mat[[row, col]];
+                    (val.abs() > 1e-14).then(|| (pid_tuples[col].clone(), val))
+                })
+                .collect();
+            if entries.is_empty() {
+                return false;
+            }
+            new_channels.push(Channel::new(entries));
+        }
+
+        let num_orders = self.orders.len();
+        let num_bins = self.bwfl.len();
+        let mut new_subgrids =
+            Array3::from_shape_simple_fn((num_orders, num_bins, rank), || EmptySubgridV1.into());
+
+        for order_idx in 0..num_orders {
+            for bin_idx in 0..num_bins {
+                for new_ch in 0..rank {
+                    let mut acc: SubgridEnum = EmptySubgridV1.into();
+                    for old_ch in 0..num_channels {
+                        let coeff = c_mat[[old_ch, new_ch]];
+                        if coeff == 0.0 {
+                            continue;
+                        }
+                        let src = &self.subgrids[[order_idx, bin_idx, old_ch]];
+                        if src.is_empty() {
+                            continue;
+                        }
+                        let mut scaled = src.clone();
+                        if !approx_eq!(f64, coeff, 1.0, ulps = 0) {
+                            scaled.scale(coeff);
+                        }
+                        merge_subgrid(&mut acc, scaled);
+                    }
+                    if !acc.is_empty() && acc.indexed_iter().next().is_none() {
+                        acc = EmptySubgridV1.into();
+                    }
+                    new_subgrids[[order_idx, bin_idx, new_ch]] = acc;
+                }
+            }
+        }
+
+        self.channels = new_channels;
+        self.subgrids = new_subgrids;
+
+        true
+    }
+
     /// Optional reference cross sections and uncertainties carried with this grid.
     #[must_use]
     pub const fn reference(&self) -> &Reference {
@@ -1663,6 +1787,162 @@ impl Grid {
 
         Ok(())
     }
+}
+
+/// Computes the CR factorization `A = C R` of `matrix` using Gauss-Jordan elimination with
+/// complete pivoting.
+///
+/// Returns `(C, R)` where `C` contains `r` linearly independent columns of `matrix` and `R` is
+/// the reduced row echelon form (permuted back to the original column ordering) with entries
+/// satisfying `|v| <= 1e-14` zeroed to match [`Channel::new`]. Returns `None` if `matrix` is
+/// empty, zero, contains non-finite entries, or if the reconstructed residual exceeds `1e-12`
+/// relative to the matrix max norm.
+fn cr_factorization(matrix: &Array2<f64>) -> Option<(Array2<f64>, Array2<f64>)> {
+    let (rows, cols) = matrix.dim();
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+
+    let mut norm_a = 0.0_f64;
+    for &val in matrix {
+        if !val.is_finite() {
+            return None;
+        }
+        norm_a = norm_a.max(val.abs());
+    }
+    if norm_a == 0.0 {
+        return None;
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "matrix dimensions fit easily within exact f64 range"
+    )]
+    let piv_tol = (rows.max(cols) as f64) * f64::EPSILON * norm_a;
+
+    let mut work = matrix.clone();
+    let mut col_perm: Vec<usize> = (0..cols).collect();
+    let mut rank = 0;
+
+    while rank < rows.min(cols) {
+        let mut piv_row = rank;
+        let mut piv_col = rank;
+        let mut max_val = 0.0_f64;
+
+        for r in rank..rows {
+            for c in rank..cols {
+                let abs_val = work[[r, c]].abs();
+                if abs_val > max_val {
+                    max_val = abs_val;
+                    piv_row = r;
+                    piv_col = c;
+                }
+            }
+        }
+
+        if max_val <= piv_tol {
+            break;
+        }
+
+        if piv_row != rank {
+            for c in rank..cols {
+                let tmp = work[[rank, c]];
+                work[[rank, c]] = work[[piv_row, c]];
+                work[[piv_row, c]] = tmp;
+            }
+        }
+
+        if piv_col != rank {
+            for r in 0..rows {
+                let tmp = work[[r, rank]];
+                work[[r, rank]] = work[[r, piv_col]];
+                work[[r, piv_col]] = tmp;
+            }
+            col_perm.swap(rank, piv_col);
+        }
+
+        let pivot = work[[rank, rank]];
+        work[[rank, rank]] = 1.0;
+        for c in (rank + 1)..cols {
+            work[[rank, c]] /= pivot;
+        }
+
+        for r in 0..rows {
+            if r == rank {
+                continue;
+            }
+            let factor = work[[r, rank]];
+            if factor == 0.0 {
+                continue;
+            }
+            work[[r, rank]] = 0.0;
+            for c in (rank + 1)..cols {
+                work[[r, c]] = factor.mul_add(-work[[rank, c]], work[[r, c]]);
+            }
+        }
+
+        rank += 1;
+    }
+
+    if rank == 0 {
+        return None;
+    }
+
+    let mut c_mat = Array2::<f64>::zeros((rows, rank));
+    for (new_col, &orig_col) in col_perm.iter().take(rank).enumerate() {
+        for r in 0..rows {
+            c_mat[[r, new_col]] = matrix[[r, orig_col]];
+        }
+    }
+
+    let mut r_mat = Array2::<f64>::zeros((rank, cols));
+    for r in 0..rank {
+        for (perm_col, &orig_col) in col_perm.iter().enumerate() {
+            let val = work[[r, perm_col]];
+            if val.abs() > 1e-14 {
+                r_mat[[r, orig_col]] = val;
+            }
+        }
+    }
+
+    // Verify reconstruction accuracy against `1e-12 * norm_a`.
+    let verify_tol = 1e-12 * norm_a;
+    for r in 0..rows {
+        for c in 0..cols {
+            let mut recon = 0.0_f64;
+            for k in 0..rank {
+                recon = c_mat[[r, k]].mul_add(r_mat[[k, c]], recon);
+            }
+            if !recon.is_finite() || (recon - matrix[[r, c]]).abs() > verify_tol {
+                return None;
+            }
+        }
+    }
+
+    Some((c_mat, r_mat))
+}
+
+/// Merges `other` into `acc`, converting `acc` to [`ImportSubgridV1`] if the variants or node
+/// coordinates do not match.
+fn merge_subgrid(acc: &mut SubgridEnum, other: SubgridEnum) {
+    if other.is_empty() {
+        return;
+    }
+    if acc.is_empty() {
+        *acc = other;
+        return;
+    }
+    let compatible_interp = matches!(
+        (&*acc, &other),
+        (
+            SubgridEnum::InterpSubgridV1(_),
+            SubgridEnum::InterpSubgridV1(_)
+        )
+    ) && acc.node_values() == other.node_values();
+    if !compatible_interp && !matches!(acc, SubgridEnum::ImportSubgridV1(_)) {
+        *acc = ImportSubgridV1::from(&*acc).into();
+    }
+    acc.merge(&other, None);
 }
 
 #[cfg(test)]
@@ -2150,5 +2430,173 @@ mod tests {
 
         assert_eq!(info.ren1.len(), 1);
         assert_approx_eq!(f64, info.ren1[0], 6456.443904000001, ulps = 64);
+    }
+
+    fn test_subgrid(val: f64) -> SubgridEnum {
+        let mut arr = PackedArray::new(vec![1, 2, 2]);
+        arr[[0, 0, 0]] = val;
+        arr[[0, 1, 0]] = 2.0 * val;
+        arr[[0, 0, 1]] = 3.0 * val;
+        arr[[0, 1, 1]] = 0.5 * val;
+        ImportSubgridV1::new(arr, vec![vec![100.0], vec![0.1, 0.5], vec![0.2, 0.6]]).into()
+    }
+
+    fn convolve_with_test_pdfs(grid: &Grid) -> Vec<f64> {
+        let mut pdf1 = |pid: i32, x: f64, q2: f64| -> f64 {
+            let pid_f = f64::from(pid);
+            (pid_f.mul_add(0.13, 1.7) * (1.0 - x) * x.sqrt()) / (1.0 + q2.ln() * 0.05)
+        };
+        let mut pdf2 = |pid: i32, x: f64, q2: f64| -> f64 {
+            let pid_f = f64::from(pid);
+            (pid_f.mul_add(-0.09, 2.3) * (1.0 - x).powi(2)) / (1.0 + q2.ln() * 0.03)
+        };
+        let mut alphas = |_q2: f64| 0.118;
+        let mut cache = ConvolutionCache::new(
+            grid.convolutions().to_vec(),
+            vec![&mut pdf1, &mut pdf2],
+            &mut alphas,
+        );
+        grid.convolve(&mut cache, &[], &[], &[], &[(1.0, 1.0, 1.0)])
+    }
+
+    #[test]
+    fn cr_factorization_basic() {
+        let mat = ndarray::array![[1.0, 1.0], [1.0, -1.0], [2.0, 0.0]];
+        let (c_mat, r_mat) = cr_factorization(&mat).unwrap();
+        assert_eq!(c_mat.dim(), (3, 2));
+        assert_eq!(r_mat.dim(), (2, 2));
+        let recon = c_mat.dot(&r_mat);
+        for (&a, &b) in mat.iter().zip(recon.iter()) {
+            assert_approx_eq!(f64, a, b, epsilon = 1e-13);
+        }
+
+        // Complete pivoting with zero top-left block and wide dynamic range.
+        let scaled = ndarray::array![[0.0, 0.0, 1e-6], [0.0, 1e6, 2e6], [0.0, 3e6, 6e6]];
+        let (c2, r2) = cr_factorization(&scaled).unwrap();
+        assert_eq!(c2.ncols(), 2);
+        let recon2 = c2.dot(&r2);
+        for (&a, &b) in scaled.iter().zip(recon2.iter()) {
+            assert_approx_eq!(f64, a, b, epsilon = 1e-6);
+        }
+
+        // Edge cases.
+        assert!(cr_factorization(&Array2::zeros((3, 3))).is_none());
+        assert!(cr_factorization(&Array2::zeros((0, 2))).is_none());
+        assert!(cr_factorization(&ndarray::array![[f64::NAN, 1.0], [1.0, 2.0]]).is_none());
+    }
+
+    #[test]
+    fn grid_reduce_channels_linear_dependence() {
+        let mut grid = Grid::new(
+            BinsWithFillLimits::from_fill_limits([0.0, 1.0, 2.0].to_vec()).unwrap(),
+            vec![Order::new(0, 2, 0, 0, 0)],
+            vec![
+                channel![1.0 * (2, -2) + 1.0 * (1, -1)],
+                channel![1.0 * (2, -2) + -1.0 * (1, -1)],
+                channel![2.0 * (2, -2)],
+            ],
+            PidBasis::Pdg,
+            vec![Conv::new(ConvType::UnpolPDF, 2212); 2],
+            v0::default_interps(false, 2),
+            vec![Kinematics::Scale(0), Kinematics::X(0), Kinematics::X(1)],
+            Scales {
+                ren: ScaleFuncForm::Scale(0),
+                fac: ScaleFuncForm::Scale(0),
+                frg: ScaleFuncForm::NoScale,
+            },
+        );
+
+        grid.subgrids_mut()[[0, 0, 0]] = test_subgrid(1.5);
+        grid.subgrids_mut()[[0, 0, 1]] = test_subgrid(-0.7);
+        grid.subgrids_mut()[[0, 0, 2]] = test_subgrid(2.3);
+        grid.subgrids_mut()[[0, 1, 0]] = test_subgrid(0.4);
+        grid.subgrids_mut()[[0, 1, 2]] = test_subgrid(1.1);
+
+        let before = convolve_with_test_pdfs(&grid);
+        assert!(grid.reduce_channels());
+        assert_eq!(grid.channels().len(), 2);
+        let after = convolve_with_test_pdfs(&grid);
+
+        for (lhs, rhs) in before.iter().zip(after.iter()) {
+            assert_approx_eq!(f64, *lhs, *rhs, epsilon = 1e-12, ulps = 64);
+        }
+
+        // Full row rank after reduction: calling again is a no-op.
+        assert!(!grid.reduce_channels());
+    }
+
+    #[test]
+    fn grid_reduce_channels_disjoint_bins() {
+        let mut grid = Grid::new(
+            BinsWithFillLimits::from_fill_limits([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0].to_vec())
+                .unwrap(),
+            vec![Order::new(0, 2, 0, 0, 0)],
+            vec![
+                channel![1.0 * (2, -2) + 0.25 * (1, -1)],
+                channel![1.0 * (2, -2) + 0.50 * (1, -1)],
+                channel![1.0 * (2, -2) + 0.75 * (1, -1)],
+                channel![1.0 * (2, -2) + 1.00 * (1, -1)],
+                channel![1.0 * (2, -2) + 1.25 * (1, -1)],
+                channel![1.0 * (2, -2) + 1.50 * (1, -1)],
+            ],
+            PidBasis::Pdg,
+            vec![Conv::new(ConvType::UnpolPDF, 2212); 2],
+            v0::default_interps(false, 2),
+            vec![Kinematics::Scale(0), Kinematics::X(0), Kinematics::X(1)],
+            Scales {
+                ren: ScaleFuncForm::Scale(0),
+                fac: ScaleFuncForm::Scale(0),
+                frg: ScaleFuncForm::NoScale,
+            },
+        );
+
+        for (bin, scale) in [1.0, 1.3, 1.6, 1.9, 2.2, 2.5].into_iter().enumerate() {
+            grid.subgrids_mut()[[0, bin, bin]] = test_subgrid(scale);
+        }
+
+        let before = convolve_with_test_pdfs(&grid);
+        assert!(grid.reduce_channels());
+        assert_eq!(grid.channels().len(), 2);
+        let after = convolve_with_test_pdfs(&grid);
+
+        for (lhs, rhs) in before.iter().zip(after.iter()) {
+            assert_approx_eq!(f64, *lhs, *rhs, epsilon = 1e-12, ulps = 64);
+        }
+    }
+
+    #[test]
+    fn grid_reduce_channels_mixed_subgrids_and_cancellation() {
+        let mut grid = Grid::new(
+            BinsWithFillLimits::from_fill_limits([0.0, 1.0, 2.0].to_vec()).unwrap(),
+            vec![Order::new(0, 2, 0, 0, 0)],
+            vec![channel![1.0 * (2, -2)], channel![1.0 * (2, -2)]],
+            PidBasis::Pdg,
+            vec![Conv::new(ConvType::UnpolPDF, 2212); 2],
+            v0::default_interps(false, 2),
+            vec![Kinematics::Scale(0), Kinematics::X(0), Kinematics::X(1)],
+            Scales {
+                ren: ScaleFuncForm::Scale(0),
+                fac: ScaleFuncForm::Scale(0),
+                frg: ScaleFuncForm::NoScale,
+            },
+        );
+
+        // Bin 0: mixed InterpSubgridV1 + ImportSubgridV1.
+        grid.fill(0, 0.5, 0, &[100.0, 0.2, 0.3], 2.5);
+        grid.subgrids_mut()[[0, 0, 1]] = test_subgrid(1.25);
+
+        // Bin 1: exact cancellation.
+        grid.subgrids_mut()[[0, 1, 0]] = test_subgrid(3.0);
+        grid.subgrids_mut()[[0, 1, 1]] = test_subgrid(-3.0);
+
+        let before = convolve_with_test_pdfs(&grid);
+        assert!(grid.reduce_channels());
+        assert_eq!(grid.channels().len(), 1);
+        assert!(grid.subgrids()[[0, 1, 0]].is_empty());
+        let after = convolve_with_test_pdfs(&grid);
+
+        for (lhs, rhs) in before.iter().zip(after.iter()) {
+            assert_approx_eq!(f64, *lhs, *rhs, epsilon = 1e-12, ulps = 64);
+        }
     }
 }
